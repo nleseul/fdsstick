@@ -46,10 +46,11 @@ fdsstick info                     # device + flash info (firmware, size, usage, 
 fdsstick list                     # list stored disks (add -a/--advanced for addresses)
 fdsstick export 4                 # export disk 4 to <name>.fds
 fdsstick export 4 out.fds         # ...to a specific file
+fdsstick export 4 7 9 -o ./dumps  # export several disks into a directory
 fdsstick export --all ./dumps     # export every stored disk into a directory
-fdsstick add game.fds ...         # write disk image(s) to flash + boot menu
+fdsstick add game.fds ...         # write disk image(s) to flash + boot menu (globs work)
 fdsstick remove 4                 # remove disk 4 from the menu (prompts; -y to skip)
-fdsstick remove 4 --wipe          # ...and erase its flash blocks too
+fdsstick remove 4 7 9 --wipe      # remove several at once, erasing their blocks
 fdsstick backup fds.bin           # snapshot all stored disks + menu to a file
 fdsstick restore fds.bin          # restore a backup (prompts; -y to skip)
 ```

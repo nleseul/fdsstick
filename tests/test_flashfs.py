@@ -145,6 +145,32 @@ class TestWriteReadRoundTrip:
         added = flashfs.add_disks(f, [(_make_fds(sides=1), "New")])
         assert added[0].addr == 0x30 << 12
 
+    def test_remove_multiple_indices(self):
+        recs = (b"\x00\x20Alpha\xff\x00\x30Beta\xff\x00\x40Gamma\xff"
+                b"\x00\x50Delta\xff\xff")
+        side = bytearray()
+        info = bytearray(0x38)
+        info[0] = 0x01
+        info[1:15] = b"*NINTENDO-HVC*"
+        side += info + bytes([0x02, 1])
+        hdr = bytearray(0x10)
+        hdr[0] = 0x03
+        hdr[0x0D] = len(recs) & 0xFF
+        hdr[0x0E] = (len(recs) >> 8) & 0xFF
+        side += hdr + bytes([0x04]) + recs
+        built = fdscodec.build_side(bytes(side).ljust(fdscodec.FDS_SIDE_SIZE, b"\x00"))
+        f = FakeFlash()
+        f.mem[flashfs.DIR_ADDR + 0x100:flashfs.DIR_ADDR + 0x100 + len(built)] = built
+        for sec in (0x20, 0x30, 0x40, 0x50):
+            flashfs.write_disk_image(f, sec << 12, _make_fds(sides=1))
+        # Remove indices 0 and 2 (Alpha, Gamma) — resolved before any shift.
+        removed = flashfs.remove_disks(f, [2, 0], wipe=True)
+        names = {n for _, n in flashfs._current_records(f)}
+        assert names == {b"Beta", b"Delta"}
+        assert {e.name for e in removed} == {"Alpha", "Gamma"}
+        assert f.read(0x20 << 12, 4) == b"\xff" * 4   # Alpha wiped
+        assert f.read(0x40 << 12, 4) == b"\xff" * 4   # Gamma wiped
+
     def test_two_sided(self):
         fds = _make_fds(sides=2, files=1)
         f = FakeFlash()

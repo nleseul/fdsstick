@@ -97,34 +97,53 @@ def cmd_list(args) -> int:
 
 
 def cmd_export(args) -> int:
+    ints, others = [], []
+    for t in args.targets:
+        try:
+            ints.append(int(t, 0))
+        except ValueError:
+            others.append(t)
+
+    def _dump(dev, index, path):
+        fds = dev.export_disk(index)
+        with open(path, "wb") as f:
+            f.write(fds)
+        return path, len(fds)
+
     with FdsStick.open() as dev:
         dev.identify()
         disks = dev.list_disks()
+
         if args.all:
-            outdir = args.target or args.output or "."
+            outdir = args.outdir or (others[0] if others else ".")
             os.makedirs(outdir, exist_ok=True)
             for d in disks:
-                path = os.path.join(outdir, _safe_name(d.name) + ".fds")
-                with open(path, "wb") as f:
-                    f.write(dev.export_disk(d.index))
+                path, _ = _dump(dev, d.index, os.path.join(outdir, _safe_name(d.name) + ".fds"))
                 print(f"  [{d.index:2d}] {path}")
             return 0
-        if args.target is None:
-            print("error: give a disk index (see 'list'), or use --all.", file=sys.stderr)
+        if not ints:
+            print("error: give one or more disk indices (see 'list'), or use --all.",
+                  file=sys.stderr)
             return 1
-        try:
-            index = int(args.target, 0)
-        except ValueError:
-            print(f"error: invalid disk index '{args.target}'.", file=sys.stderr)
+        bad = [i for i in ints if not (0 <= i < len(disks))]
+        if bad:
+            print(f"error: index {bad[0]} out of range (0..{len(disks)-1}).", file=sys.stderr)
             return 1
-        if not (0 <= index < len(disks)):
-            print(f"error: index {index} out of range (0..{len(disks)-1}).", file=sys.stderr)
+        # Single disk (default or explicitly named output): one clean "Saved" line.
+        if len(ints) == 1 and len(others) <= 1 and not args.outdir:
+            out = others[0] if others else _safe_name(disks[ints[0]].name) + ".fds"
+            path, n = _dump(dev, ints[0], out)
+            print(f"Saved {path} ({_fmt_size(n)}).")
+            return 0
+        if others:
+            print("error: a named output file only works for a single disk; "
+                  "use -o DIR for multiple.", file=sys.stderr)
             return 1
-        fds = dev.export_disk(index)
-        out = args.output or _safe_name(disks[index].name) + ".fds"
-        with open(out, "wb") as f:
-            f.write(fds)
-        print(f"Saved {out} ({_fmt_size(len(fds))}).")
+        outdir = args.outdir or "."
+        os.makedirs(outdir, exist_ok=True)
+        for i in sorted(set(ints)):
+            path, _ = _dump(dev, i, os.path.join(outdir, _safe_name(disks[i].name) + ".fds"))
+            print(f"  [{i:2d}] {path}")
     return 0
 
 
@@ -145,17 +164,24 @@ def cmd_remove(args) -> int:
     with FdsStick.open() as dev:
         dev.identify()
         disks = dev.list_disks()
-        if not (0 <= args.index < len(disks)):
-            print(f"error: index {args.index} out of range (0..{len(disks)-1}).",
-                  file=sys.stderr)
+        indices = sorted(set(args.index))
+        bad = [i for i in indices if not (0 <= i < len(disks))]
+        if bad:
+            print(f"error: index {bad[0]} out of range (0..{len(disks)-1}).", file=sys.stderr)
             return 1
-        target = disks[args.index]
-        what = "erase and remove" if args.wipe else "remove from the menu"
-        if not _confirm(f"{what.capitalize()} [{args.index}] \"{target.name}\"?", args.yes):
+        targets = [disks[i] for i in indices]
+        what = "Erase and remove" if args.wipe else "Remove"
+        if len(targets) == 1:
+            prompt = f"{what} [{indices[0]}] \"{targets[0].name}\"?"
+        else:
+            names = "".join(f"\n    [{i}] {disks[i].name}" for i in indices)
+            prompt = f"{what} these {len(targets)} disks?{names}\nProceed?"
+        if not _confirm(prompt, args.yes):
             print("Cancelled.")
             return 0
-        dev.remove_disk(args.index, wipe=args.wipe)
-        print(f"Removed \"{target.name}\"" + (" (data wiped)." if args.wipe else "."))
+        dev.remove_disks(indices, wipe=args.wipe)
+        suffix = " (data wiped)" if args.wipe else ""
+        print(f"Removed {len(targets)} disk(s){suffix}.")
     return 0
 
 
@@ -231,21 +257,22 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Show flash addresses and sectors.")
     pl.set_defaults(func=cmd_list)
 
-    pe = sub.add_parser("export", help="Export a stored disk image as .fds.")
-    pe.add_argument("target", nargs="?", default=None,
-                    help="Disk index (see 'list'); or output directory with --all.")
-    pe.add_argument("output", nargs="?", default=None, help="Output .fds file.")
-    pe.add_argument("--all", action="store_true",
-                    help="Export every stored disk (target is the output directory).")
+    pe = sub.add_parser("export", help="Export stored disk image(s) as .fds.")
+    pe.add_argument("targets", nargs="*", default=[],
+                    help="Disk index/indices (see 'list'); one index may be followed "
+                         "by an output .fds filename.")
+    pe.add_argument("-o", "--outdir", default=None,
+                    help="Directory to write into (for multiple disks or --all).")
+    pe.add_argument("--all", action="store_true", help="Export every stored disk.")
     pe.set_defaults(func=cmd_export)
 
     pa = sub.add_parser("add", help="Write .fds image(s) to flash and add to the boot menu.")
     pa.add_argument("files", nargs="+")
     pa.set_defaults(func=cmd_add)
 
-    pr = sub.add_parser("remove", help="Remove a stored disk from the boot menu.")
-    pr.add_argument("index", type=int, help="Disk index (see 'list').")
-    pr.add_argument("--wipe", action="store_true", help="Also erase the disk's flash blocks.")
+    pr = sub.add_parser("remove", help="Remove stored disk(s) from the boot menu.")
+    pr.add_argument("index", type=int, nargs="+", help="Disk index/indices (see 'list').")
+    pr.add_argument("--wipe", action="store_true", help="Also erase the disks' flash blocks.")
     pr.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt.")
     pr.set_defaults(func=cmd_remove)
 

@@ -247,22 +247,30 @@ def _first_fit(occupied: set[int], n_blocks: int, total_blocks: int,
 
 
 def remove_disk(flash, index: int, wipe: bool = False) -> DiskEntry:
-    """Remove stored disk ``index`` from the boot menu (optionally erasing its data).
+    """Remove one stored disk by index (see :func:`remove_disks`)."""
+    return remove_disks(flash, [index], wipe)[0]
 
-    By default only unlinks the disk from the menu game list; with ``wipe=True`` the
-    disk's 64 KB block(s) are also erased to free the space. Returns the removed entry.
+
+def remove_disks(flash, indices: list[int], wipe: bool = False) -> list[DiskEntry]:
+    """Remove stored disks ``indices`` from the boot menu (optionally erasing data).
+
+    Indices are resolved against the current list *before* any removal, so passing
+    several is safe (no index-shifting surprises). The menu is rewritten once. With
+    ``wipe=True`` each removed disk's 64 KB block(s) are erased. Returns the entries.
     """
     disks = list_disks(flash)
-    if not (0 <= index < len(disks)):
-        raise ValueError(f"Disk index {index} out of range (0..{len(disks)-1}).")
-    entry = disks[index]
-    ptr = entry.addr >> 12
-    records = [r for r in _current_records(flash) if r[0] != ptr]
-    _rebuild_menu(flash, records)
+    targets = []
+    for i in sorted(set(indices)):
+        if not (0 <= i < len(disks)):
+            raise ValueError(f"Disk index {i} out of range (0..{len(disks)-1}).")
+        targets.append(disks[i])
+    drop = {e.addr >> 12 for e in targets}
+    _rebuild_menu(flash, [r for r in _current_records(flash) if r[0] not in drop])
     if wipe:
-        for i in range(entry.sides):
-            flash.erase_block64(entry.addr + i * BLOCK)
-    return entry
+        for e in targets:
+            for j in range(e.sides):
+                flash.erase_block64(e.addr + j * BLOCK)
+    return targets
 
 
 def _current_records(flash) -> list[tuple[int, bytes]]:

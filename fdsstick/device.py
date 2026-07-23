@@ -80,6 +80,10 @@ class FdsStick:
         """Remove stored disk ``index`` from the boot menu (optionally erase its data)."""
         return flashfs.remove_disk(self.flash, index, wipe)
 
+    def remove_disks(self, indices: list[int], wipe: bool = False) -> list[flashfs.DiskEntry]:
+        """Remove several stored disks by index in one operation."""
+        return flashfs.remove_disks(self.flash, indices, wipe)
+
     def backup(self, progress=None) -> bytes:
         """Snapshot the in-use flash region (menu + all disks)."""
         return flashfs.backup(self.flash, progress)
