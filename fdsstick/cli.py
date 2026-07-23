@@ -1,0 +1,291 @@
+"""Command-line interface for the cross-platform FDSStick tool.
+
+Primary (flash-management) commands are top-level: ``list``, ``export``, ``add``,
+``remove``, ``backup``, ``restore``. Low-level utilities live under ``diag``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+from . import fdscodec, flashfs
+from .device import FdsStick
+from .transport import FdsStickError, FdsStickNotFound
+
+
+# --------------------------------------------------------------------------- #
+# Shared helpers
+# --------------------------------------------------------------------------- #
+def _fmt_size(n: int) -> str:
+    mb = n / (1024 * 1024)
+    return f"{mb:.1f} MiB" if mb >= 1 else f"{n / 1024:.0f} KiB"
+
+
+def _pct(used: int, total: int) -> int:
+    return round(used * 100 / total) if total else 0
+
+
+def _progress(done: int, total: int) -> None:
+    pct = (done * 100 // total) if total else 100
+    print(f"\r  {pct:3d}% ({_fmt_size(done)}/{_fmt_size(total)})",
+          end="", file=sys.stderr, flush=True)
+
+
+def _confirm(prompt: str, assume_yes: bool) -> bool:
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        print("error: refusing to proceed without confirmation (use -y).", file=sys.stderr)
+        return False
+    try:
+        return input(f"{prompt} [y/N] ").strip().lower() in ("y", "yes")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def _print_disk_list(dev: FdsStick, advanced: bool) -> None:
+    """The single source of truth for rendering the stored-disk list."""
+    disks = dev.list_disks()
+    used, total = dev.usage()
+    print(f"{len(disks)} disk(s) stored — {_fmt_size(used)} / {_fmt_size(total)} "
+          f"used ({_pct(used, total)}%), {_fmt_size(total - used)} free")
+    print()
+    width = max((len(d.name) for d in disks), default=0)
+    for d in disks:
+        sides = "2-sided" if d.sides == 2 else "1-sided"
+        line = f"  {d.index:2d}  {d.name:<{width}}  [{sides}]"
+        if advanced:
+            code = dev.flash.read(d.addr + 0x111, 4)  # FDS disk-info game name (4 chars)
+            code = "".join(chr(c) if 0x20 <= c < 0x7F else "." for c in code)
+            line += f"  code={code!r:8}  @0x{d.addr:06X} (sector 0x{d.addr >> 12:03X})"
+        print(line)
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+def cmd_info(_args) -> int:
+    with FdsStick.open() as dev:
+        info = dev.identify()
+        di = dev.device_info()
+        disks = dev.list_disks()
+        used, total = dev.usage()
+        rel = di.get("release_number")
+        print("FDSStick")
+        print(f"  Product:      {di.get('product') or '?'}")
+        if di.get("serial"):
+            print(f"  Serial:       {di['serial']}")
+        if rel:
+            print(f"  Firmware:     v{rel >> 8}.{rel & 0xFF} (0x{rel:04X})")
+        print(f"  Flash:        {info.manufacturer} (JEDEC {info.jedec_id.hex().upper()}), "
+              f"{_fmt_size(info.flash_size)}, "
+              f"{'4' if info.four_byte_addr else '3'}-byte addressing")
+        print(f"  Stored disks: {len(disks)}")
+        print(f"  Flash used:   {_fmt_size(used)} / {_fmt_size(total)} "
+              f"({_pct(used, total)}%)")
+    return 0
+
+
+def cmd_list(args) -> int:
+    with FdsStick.open() as dev:
+        dev.identify()
+        _print_disk_list(dev, args.advanced)
+    return 0
+
+
+def cmd_export(args) -> int:
+    with FdsStick.open() as dev:
+        dev.identify()
+        disks = dev.list_disks()
+        if args.all:
+            outdir = args.target or args.output or "."
+            os.makedirs(outdir, exist_ok=True)
+            for d in disks:
+                path = os.path.join(outdir, _safe_name(d.name) + ".fds")
+                with open(path, "wb") as f:
+                    f.write(dev.export_disk(d.index))
+                print(f"  [{d.index:2d}] {path}")
+            return 0
+        if args.target is None:
+            print("error: give a disk index (see 'list'), or use --all.", file=sys.stderr)
+            return 1
+        try:
+            index = int(args.target, 0)
+        except ValueError:
+            print(f"error: invalid disk index '{args.target}'.", file=sys.stderr)
+            return 1
+        if not (0 <= index < len(disks)):
+            print(f"error: index {index} out of range (0..{len(disks)-1}).", file=sys.stderr)
+            return 1
+        fds = dev.export_disk(index)
+        out = args.output or _safe_name(disks[index].name) + ".fds"
+        with open(out, "wb") as f:
+            f.write(fds)
+        print(f"Saved {out} ({_fmt_size(len(fds))}).")
+    return 0
+
+
+def cmd_add(args) -> int:
+    items = []
+    for path in args.files:
+        with open(path, "rb") as f:
+            items.append((f.read(), os.path.splitext(os.path.basename(path))[0]))
+    with FdsStick.open() as dev:
+        dev.identify()
+        print(f"Adding {len(items)} disk(s)...", file=sys.stderr)
+        for a in dev.add_disks(items):
+            print(f"  + {a.name}  [{'2-sided' if a.sides == 2 else '1-sided'}]")
+    return 0
+
+
+def cmd_remove(args) -> int:
+    with FdsStick.open() as dev:
+        dev.identify()
+        disks = dev.list_disks()
+        if not (0 <= args.index < len(disks)):
+            print(f"error: index {args.index} out of range (0..{len(disks)-1}).",
+                  file=sys.stderr)
+            return 1
+        target = disks[args.index]
+        what = "erase and remove" if args.wipe else "remove from the menu"
+        if not _confirm(f"{what.capitalize()} [{args.index}] \"{target.name}\"?", args.yes):
+            print("Cancelled.")
+            return 0
+        dev.remove_disk(args.index, wipe=args.wipe)
+        print(f"Removed \"{target.name}\"" + (" (data wiped)." if args.wipe else "."))
+    return 0
+
+
+def cmd_backup(args) -> int:
+    with FdsStick.open() as dev:
+        dev.identify()
+        print("Backing up flash...", file=sys.stderr)
+        data = dev.backup(progress=_progress)
+        print(file=sys.stderr)
+        with open(args.output, "wb") as f:
+            f.write(data)
+        print(f"Saved {args.output} ({_fmt_size(len(data))}).")
+    return 0
+
+
+def cmd_restore(args) -> int:
+    with open(args.input, "rb") as f:
+        data = f.read()
+    with FdsStick.open() as dev:
+        dev.identify()
+        if not _confirm(f"Restore {_fmt_size(len(data))} from \"{args.input}\", "
+                        f"overwriting current disks?", args.yes):
+            print("Cancelled.")
+            return 0
+        print("Restoring...", file=sys.stderr)
+        dev.restore(data, progress=_progress)
+        print(file=sys.stderr)
+        print(f"Restored {_fmt_size(len(data))}.")
+    return 0
+
+
+def cmd_diag_read(args) -> int:
+    with FdsStick.open() as dev:
+        dev.identify()
+        data = dev.flash.read(args.addr, args.length)
+        with open(args.output, "wb") as f:
+            f.write(data)
+        print(f"Saved {args.output} ({len(data)} bytes) from 0x{args.addr:X}.")
+    return 0
+
+
+def cmd_diag_encode(args) -> int:
+    with open(args.input, "rb") as f:
+        fds_data = f.read()
+    try:
+        sides = [fdscodec.build_side(s) for s in fdscodec.split_sides(fds_data)]
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    for i, s in enumerate(sides):
+        out = f"{args.input}.side{i}.bin"
+        with open(out, "wb") as f:
+            f.write(s)
+        print(f"Wrote {out} ({len(s)} bytes).")
+    return 0
+
+
+def _safe_name(name: str) -> str:
+    return "".join(c if c.isalnum() or c in " -_()[].," else "_" for c in name).strip()
+
+
+# --------------------------------------------------------------------------- #
+# Parser
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="fdsstick", description="Cross-platform FDSStick tool.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("info", help="Show device and flash information.").set_defaults(func=cmd_info)
+
+    pl = sub.add_parser("list", help="List disk images stored in flash.")
+    pl.add_argument("-a", "--advanced", action="store_true",
+                    help="Show flash addresses and sectors.")
+    pl.set_defaults(func=cmd_list)
+
+    pe = sub.add_parser("export", help="Export a stored disk image as .fds.")
+    pe.add_argument("target", nargs="?", default=None,
+                    help="Disk index (see 'list'); or output directory with --all.")
+    pe.add_argument("output", nargs="?", default=None, help="Output .fds file.")
+    pe.add_argument("--all", action="store_true",
+                    help="Export every stored disk (target is the output directory).")
+    pe.set_defaults(func=cmd_export)
+
+    pa = sub.add_parser("add", help="Write .fds image(s) to flash and add to the boot menu.")
+    pa.add_argument("files", nargs="+")
+    pa.set_defaults(func=cmd_add)
+
+    pr = sub.add_parser("remove", help="Remove a stored disk from the boot menu.")
+    pr.add_argument("index", type=int, help="Disk index (see 'list').")
+    pr.add_argument("--wipe", action="store_true", help="Also erase the disk's flash blocks.")
+    pr.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt.")
+    pr.set_defaults(func=cmd_remove)
+
+    pb = sub.add_parser("backup", help="Back up the stored disks + menu to a file.")
+    pb.add_argument("output")
+    pb.set_defaults(func=cmd_backup)
+
+    ps = sub.add_parser("restore", help="Restore a backup file to flash (overwrites).")
+    ps.add_argument("input")
+    ps.add_argument("-y", "--yes", action="store_true", help="Skip the confirmation prompt.")
+    ps.set_defaults(func=cmd_restore)
+
+    pd = sub.add_parser("diag", help="Low-level diagnostic utilities.")
+    dsub = pd.add_subparsers(dest="diag_cmd", required=True)
+    dr = dsub.add_parser("read", help="Read a raw flash range to a file.")
+    dr.add_argument("addr", type=lambda x: int(x, 0))
+    dr.add_argument("length", type=lambda x: int(x, 0))
+    dr.add_argument("output")
+    dr.set_defaults(func=cmd_diag_read)
+    de = dsub.add_parser("encode", help="Offline: encode a .fds to its built byte stream(s).")
+    de.add_argument("input")
+    de.set_defaults(func=cmd_diag_encode)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except FdsStickNotFound:
+        print("error: FDSStick not found (is it connected?).", file=sys.stderr)
+        return 2
+    except FdsStickError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except FileNotFoundError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

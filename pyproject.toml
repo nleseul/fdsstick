@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fdsstick"
+version = "0.1.0"
+description = "Cross-platform command-line tool for the FDSStick (Famicom Disk System USB emulator)"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["hidapi>=0.14"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+fdsstick = "fdsstick.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fdsstick*"]
