@@ -23,6 +23,8 @@ W25Q256, 16 stored disks).
 | Flash erase + page-program primitives | ✅ validated on hardware (round-trip) |
 | Add a disk image to flash + boot menu (`flash add`) | ✅ validated on hardware (Baseball + Tennis; read back == originals) |
 | Remove a disk from the menu, optional `--wipe` (`flash remove`) | ✅ validated offline vs. device snapshot + unit tests (uses hw-proven primitives) |
+| Play a disk live from the PC (`play`) | ✅ validated on hardware (boot, run, multi-side flip, saves) |
+| Persist in-game saves back to a `.fds` | ✅ validated end-to-end (Zelda saves written back into the played `.fds` in place) |
 | Read a physical disk via the RAM adapter | 🚧 implemented from analysis; needs a disk in the adapter to validate |
 
 The USB channel is **HID feature reports** (report id = command); see `PROTOCOL.md` for
@@ -48,6 +50,8 @@ fdsstick export 4                 # export disk 4 to <name>.fds
 fdsstick export 4 out.fds         # ...to a specific file
 fdsstick export 4 7 9 -o ./dumps  # export several disks into a directory
 fdsstick export --all ./dumps     # export every stored disk into a directory
+fdsstick play game.fds            # play live from the PC (in-game saves persist to game.fds)
+fdsstick eject                    # eject the emulated disk (clear a stuck play session)
 fdsstick add game.fds ...         # write disk image(s) to flash + boot menu (globs work)
 fdsstick remove 4                 # remove disk 4 from the menu (prompts; -y to skip)
 fdsstick remove 4 7 9 --wipe      # remove several at once, erasing their blocks

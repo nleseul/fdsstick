@@ -110,6 +110,50 @@ the erase thread (`FUN_00404e30`) uses report `0x06`.
   header + built data to a 64 KB-aligned block. Round-trips (write Tennis → read back
   == original). Side B goes in the next block with the `42..` continuation header.
 
+### Live disk emulation / "play from PC" — [hw ✓]
+Streams a disk from the PC straight to the Famicom via the RAM adapter, no flashing.
+Reverse-engineered from the play thread `FUN_00408db0` and confirmed on hardware
+(Tennis booted and ran). It is **request-driven**, not a blind blast:
+
+1. **Insert**: set-feature report `0x20` = `[0x01]` (`FUN_00408840`). This asserts
+   media-set so the Famicom leaves "set disk card" and starts its motor. `[0x00]`
+   ejects.
+2. **Poll state**: get-feature report `0x21` → state byte (`FUN_00401900`). Bit 0 = the
+   Famicom is requesting to read; bit 1 = it is writing (save).
+3. **Feed**: while bit 0 is set, send the **built-format** side data (the `build_side`
+   output — *not* modulated; the device does the modulation) as OUTPUT report `0x22`,
+   256 bytes/chunk (`FUN_004019a0`). `hid_write` blocks/paces to the real-time read
+   rate. Loop the side's bytes to mimic a continuously spinning disk; restart at the
+   side's beginning each time a new read cycle starts (bit 0 rising).
+4. Multi-side disks: a side change must be a real **eject (`0x20`/`00`) → pause →
+   insert (`0x20`/`01`)** transition — FDS software only recognises a new side after
+   seeing the media removed and re-inserted (otherwise it reports e.g. ERR.07, "wrong
+   side").
+
+**Saves (bit 1, `saveDisk` = `FUN_00408bc0`).** On a write: get-feature report `0x23`
+returns a 32-byte bitmap of which 256-byte pages the Famicom wrote; those pages are read
+back via report `0x04` (`FUN_00406f20`). `play` overlays them into the fed buffer (emu
+page P ↔ feed offset `(P-1)*0x100`) so the FDS BIOS's read-back verify matches (fixes
+ERR.26 — games create/select saves and play).
+
+To **persist** the save it decodes the merged side and rewrites the `.fds`. The catch:
+the Famicom rewrites blocks at **non-byte-aligned bit offsets** (FDS gap lengths aren't
+byte multiples), so a byte-scanning parser misses them. The fix is the original's
+bit-level path, ported as `fdscodec.decode_built_bitstream`: demodulate the built buffer
+as an LSB-first bitstream to a run-length **sample** stream (`FUN_00403ea0`), find the
+32-sample sync (`DAT_004216d4`) with its ~0x300-sample lead-in, then bit-unpack each
+block and CRC-check it (`FUN_00402db0`/`FUN_00402ae0`). This round-trips the original
+disk byte-exactly and recovers the rewritten save file. `play` writes the save back into
+the `.fds` **in place** (atomically, via temp file + rename; saves accumulate across
+sides), so it's there next session — matching the original tool. `--dump-saves` still
+dumps the raw per-write buffer + dirty map for diagnostics.
+
+CLI: `fdsstick play game.fds` (`[--side N]`; `n`/`p` flip sides via eject+insert,
+`e`/`i` eject/insert, `q` quits + ejects). `fdsstick eject` clears a stuck session.
+
+Note: the earlier `0x10`/`0x12` path (`FUN_004034e0`) is a *different* write mode and is
+not what "play from PC" uses.
+
 ### Boot-menu visibility — [hw ✓] (implemented)
 The boot menu is the FDS image at `0x10000`; its **game list** is one FDS file whose
 data block is `0x80 | 0x04(type) | records | 0xFF(terminator) | CRC`, each record

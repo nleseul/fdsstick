@@ -80,6 +80,25 @@ class TestSplitSides:
         assert sides[0][:3] == b"\x01*N"
 
 
+class TestBitstreamDecode:
+    def test_roundtrip(self):
+        # build_side -> bit-level decode reproduces the side content (padded).
+        side = _minimal_side(files=((b"SAVEFILE", b"\x10\x20\x30\x40\x50"),))
+        built = fdscodec.build_side(side)
+        dec = fdscodec.decode_built_bitstream(built)
+        assert dec is not None
+        assert dec[:15] == b"\x01*NINTENDO-HVC*"
+        parsed = fdscodec.parse_side(dec.ljust(fdscodec.FDS_SIDE_SIZE, b"\x00"))
+        assert [b.block_type for b in parsed.blocks] == [1, 2, 3, 4]
+        assert parsed.blocks[3].data[1:] == b"\x10\x20\x30\x40\x50"
+
+    def test_gap_requirement(self):
+        # The sync search needs a ~0x300-sample lead-in gap; too small a gap fails.
+        built = fdscodec.build_side(_minimal_side())
+        assert fdscodec.decode_built_bitstream(built, gap=0x80) is not None
+        assert fdscodec.decode_built_bitstream(built, gap=0x08) is None
+
+
 class TestDemodulation:
     def test_expand_2bit_roundtrip(self):
         data = bytes([0b11_10_01_00, 0xFF, 0x00])

@@ -25,8 +25,15 @@ CMD_READ_MORE = 0x01        # get-feature: read data, more follows   (255 B)
 CMD_READ_FINAL = 0x02       # get-feature: read data, final          (255 B)
 CMD_SPI_XFER = 0x03         # set-feature: SPI command transfer      (63 B)
 CMD_SPI_READ_ADDR = 0x04    # set-feature: SPI read w/ address setup (8 B)
-CMD_DISK_READ_START = 0x10  # set-feature: start RAM-adapter read    (1 B)
+CMD_DISK_READ_START = 0x10  # set-feature: start RAM-adapter read (mode byte 0)
 CMD_DISK_READ_CHUNK = 0x11  # get-feature: read raw disk chunk       (255 B)
+# Live RAM-adapter disk emulation ("play from PC"):
+CMD_EMU_INSERT = 0x20       # set-feature: insert(1)/eject(0) the emulated disk
+CMD_EMU_STATE = 0x21        # get-feature: emulation state (bit0=read req, bit1=write/save)
+CMD_EMU_FEED = 0x22         # OUTPUT report: feed one 256-byte built-format data chunk
+CMD_EMU_DIRTY = 0x23        # get-feature: 32-byte bitmap of written 256-byte pages
+EMU_STATE_READ = 0x01
+EMU_STATE_WRITE = 0x02
 
 # Payload sizes (excluding the leading report-id byte) from the report descriptor.
 REPORT_SIZE = {
@@ -205,6 +212,35 @@ class Transport:
             out += self.read(chunk, more=more)
             remaining -= chunk
         return bytes(out)
+
+    # -- live disk emulation / "play from PC" (FUN_00408db0) -------------- #
+    def emu_insert(self, inserted: bool = True) -> None:
+        """Insert (or eject) the emulated disk (feature report 0x20, FUN_00408840)."""
+        self._set_feature(CMD_EMU_INSERT, bytes([1 if inserted else 0]))
+
+    def emu_state(self) -> int:
+        """Poll the emulation state byte (feature report 0x21, FUN_00401900).
+
+        Bit 0 = the Famicom is requesting to read; bit 1 = it is writing (save).
+        """
+        return self._get_feature(CMD_EMU_STATE)[1]
+
+    def emu_feed(self, chunk: bytes) -> bool:
+        """Feed one 256-byte built-format data chunk (OUTPUT report 0x22, FUN_004019a0).
+
+        Returns True if the device accepted it. ``hid_write`` blocks/paces to the
+        Famicom's real-time read; when it isn't reading, the write is refused.
+        """
+        buf = bytes([CMD_EMU_FEED]) + bytes(chunk[:0x100]).ljust(0x100, b"\x00")
+        return self._dev.write(buf) == len(buf)
+
+    def emu_dirty_map(self) -> bytes:
+        """Get the 32-byte bitmap of pages the Famicom wrote (feature report 0x23)."""
+        return self._get_feature(CMD_EMU_DIRTY)[1:1 + 32]
+
+    def emu_read_buffer(self, addr: int, length: int) -> bytes:
+        """Read the device's emulation disk buffer (same report 0x04 as flash read)."""
+        return self.spi_read_stream(addr, length, four_byte=True)
 
     # -- disk read stream (FUN_00402fd0 / FUN_00401ca0) ------------------- #
     def disk_read(self, max_bytes: int = 0x23F02) -> bytes:

@@ -199,8 +199,159 @@ def expand_2bit(demod: bytes) -> bytes:
     return bytes(out)
 
 
+def modulate(built: bytes) -> bytes:
+    """Encode a built FDS side into the raw disk bitstream for RAM-adapter playback.
+
+    Faithful port of FUN_00403440: each built byte becomes two output bytes via the
+    nibble ``WRITE_LUT``, with extra clock bits inserted to satisfy the FDS run-length
+    rule (low nibble gets ``|1`` when the previous output byte's top bit is clear and
+    the value is even; high nibble gets ``|1`` when ``byte & 0x18 == 0x08``). The output
+    is ``2 * len(built)`` bytes; index 0..1 correspond to the skipped first byte.
+    """
+    n = len(built)
+    out = bytearray(n * 2)
+    for i in range(1, n):
+        b = built[i]
+        lo = WRITE_LUT[b & 0x0F]
+        if (out[2 * i - 1] & 0x80) == 0 and (lo & 1) == 0:
+            lo |= 1
+        out[2 * i] = lo
+        hi = WRITE_LUT[b >> 4]
+        if (b & 0x18) == 0x08:
+            hi |= 1
+        out[2 * i + 1] = hi
+    return bytes(out)
+
+
 # 32-sample sync pattern the decoder scans for (DAT_004216d4).
 SYNC_PATTERN = bytes(
     (1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 1, 0,
      0, 1, 1, 2, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 0)
 )
+
+_SAMPLE_BUF = 0x88000
+
+
+# --------------------------------------------------------------------------- #
+# Bit-level built-stream decoder (port of FUN_00403ea0 + FUN_00402db0 +
+# FUN_00402ae0). Unlike parse_side / _decode_built_side (byte-aligned), this
+# demodulates the built buffer as a bitstream and re-syncs on the sync pattern,
+# so it decodes blocks the Famicom rewrote at non-byte-aligned bit offsets (saves).
+# --------------------------------------------------------------------------- #
+def _demodulate_bits(built: bytes) -> tuple[bytearray, int]:
+    """FUN_00403ea0: turn the built byte buffer (read LSB-first as bits) into the
+    run-length sample stream the block reader consumes."""
+    out = bytearray(b"\xff" * _SAMPLE_BUF)
+    i = 0
+    state = 1
+    n_bits = min(_SAMPLE_BUF, len(built) * 8)
+    for bit_idx in range(n_bits):
+        bit = (built[bit_idx >> 3] >> (bit_idx & 7)) & 1
+        state = ((state << 7) | bit) & 0xFF
+        if state == 0:
+            i += 1
+            out[i] = (out[i] + 1) & 0xFF
+        elif state == 1 or state == 0x81:
+            out[i] = (out[i] + 1) & 0xFF
+            i += 1
+        elif state == 0x80:
+            out[i] = (out[i] + 2) & 0xFF
+    for j in range(i, _SAMPLE_BUF):
+        out[j] = 3
+    return out, i
+
+
+def _read_block(samples, n, pos, outpos, blen, btype, fmt, out):
+    """FUN_00402ae0: read one block (of expected length/type) from the samples into
+    ``out`` at ``outpos``, bit-unpacking and verifying CRC. Returns (new_sample_pos,
+    new_out_pos) or None on failure."""
+    i8 = pos
+    prev = outpos & 0xFF
+    zero_run = 0
+    while True:                                   # find block start: 0x01 after >=0x300 zeros
+        s = samples[i8]
+        prev = s
+        if s == 1 and zero_run > 0x2FF:
+            prev = 1
+            i8 += 1
+            break
+        zero_run = zero_run + 1 if s == 0 else 0
+        if i8 >= n - 2:
+            return None
+        i8 += 1
+    i9 = outpos * 8
+    end = (outpos + blen) * 8 + 0x10
+    while i9 < end:
+        if i8 >= n:
+            return None
+        val = samples[i8] | (prev << 4)
+        if val == 0x11:
+            i9 += 1
+            prev = 0
+        elif val == 0x12:
+            i9 += 1
+            out[i9 >> 3] |= 1 << (i9 & 7)
+            prev = 1
+        elif val == 1 or val == 0x10:
+            out[i9 >> 3] |= 1 << (i9 & 7)
+            prev = 1
+        else:
+            prev = 0
+        i9 += 1
+        i8 += 1
+    if out[outpos] != btype:
+        return None
+    end_byte = i9 >> 3
+    if fds_crc(bytes(out[outpos:outpos + blen + 2])) != 0:
+        return None
+    out[end_byte - 2] = out[end_byte - 1] = out[end_byte] = 0
+    return i8, (end_byte - 2 if fmt != 2 else end_byte)
+
+
+def decode_built_bitstream(built: bytes, gap: int = 0x80) -> bytes | None:
+    """Decode a built (0x80-marked) side to a raw .fds side, tolerating bit-misaligned
+    blocks. Returns the side content (disk-info + amount + files, no CRC), or None.
+
+    A lead-in ``gap`` of zero bytes is prepended so the sync search finds its required
+    pre-gap (the built format itself has no lead-in)."""
+    fmt = 1
+    samples, n = _demodulate_bits(bytes(b"\x00" * gap) + bytes(built))
+    out = bytearray(0x11000)
+    pos, k = 0, 0
+    while pos < 0x10000:                          # locate the 32-sample sync pattern
+        if samples[pos] == SYNC_PATTERN[k]:
+            if k == 0x1F:
+                pos -= 0x1F
+                break
+            k += 1
+        else:
+            pos -= k
+            k = 0
+        pos += 1
+    else:
+        return None
+    pos -= 0x300
+    if pos < 0:
+        return None
+    r = _read_block(samples, n, pos, 0, 0x38, 1, fmt, out)   # disk info
+    if not r:
+        return None
+    pos, outpos = r
+    r = _read_block(samples, n, pos, outpos, 2, 2, fmt, out)  # file amount
+    if not r:
+        return None
+    pos, outpos = r
+    while outpos + 0x13 < 0x11001:
+        hdr = outpos
+        r = _read_block(samples, n, pos, outpos, 0x10, 3, fmt, out)   # file header
+        if not r:
+            break
+        pos, outpos = r
+        size = out[hdr + 0x0D] | (out[hdr + 0x0E] << 8)
+        r = _read_block(samples, n, pos, outpos, size + 1, 4, fmt, out)  # file data
+        if not r:
+            break
+        pos, outpos = r
+        if pos >= n:
+            break
+    return bytes(out[:outpos])

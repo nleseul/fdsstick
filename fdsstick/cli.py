@@ -213,6 +213,214 @@ def cmd_restore(args) -> int:
     return 0
 
 
+class _KeyReader:
+    """Non-blocking single-key reader (cbreak on POSIX, msvcrt on Windows)."""
+
+    def __init__(self):
+        self.mode = None
+        try:
+            import sys
+            if not sys.stdin.isatty():
+                return
+            import termios, tty
+            self.fd = sys.stdin.fileno()
+            self._termios = termios
+            self._old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+            self.mode = "posix"
+        except Exception:
+            try:
+                import msvcrt  # noqa: F401
+                self.mode = "win"
+            except Exception:
+                self.mode = None
+
+    def get(self):
+        import sys
+        if self.mode == "posix":
+            import select
+            if select.select([sys.stdin], [], [], 0)[0]:
+                return sys.stdin.read(1)
+        elif self.mode == "win":
+            import msvcrt
+            if msvcrt.kbhit():
+                return msvcrt.getwch()
+        return None
+
+    def close(self):
+        if self.mode == "posix":
+            self._termios.tcsetattr(self.fd, self._termios.TCSADRAIN, self._old)
+
+
+def _write_atomic(path, data):
+    """Write ``data`` to ``path`` via a temp file + rename, so an interrupted write
+    can't leave a truncated/corrupt file."""
+    import tempfile
+    folder = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _persist_side(fds_buf, side_idx, built_side, out_path):
+    """Bit-decode a written built-side into ``fds_buf`` (accumulating across sides) and
+    write the updated image to ``out_path``. Returns True on success."""
+    decoded = fdscodec.decode_built_bitstream(built_side)
+    if decoded is None:
+        return False
+    body_off = 16 if bytes(fds_buf[:4]) == fdscodec.FWNES_MAGIC else 0
+    lo = body_off + side_idx * fdscodec.FDS_SIDE_SIZE
+    fds_buf[lo:lo + fdscodec.FDS_SIDE_SIZE] = decoded[:fdscodec.FDS_SIDE_SIZE].ljust(
+        fdscodec.FDS_SIDE_SIZE, b"\x00")
+    _write_atomic(out_path, bytes(fds_buf))
+    return True
+
+
+def cmd_play(args) -> int:
+    import time
+    from . import transport
+    with open(args.file, "rb") as f:
+        fds_data = f.read()
+    try:
+        # Mutable per-side feed buffers; writes are overlaid here so read-back verifies.
+        feed = [bytearray(fdscodec.build_side(s)) for s in fdscodec.split_sides(fds_data)]
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    name = os.path.basename(args.file)
+    fds_buf = bytearray(fds_data)   # accumulates in-game saves across sides
+
+    with FdsStick.open() as dev:
+        dev.identify()
+        t = dev.t
+        cur = min(args.side, len(feed) - 1)
+        multi = len(feed) > 1
+        controls = "[e]ject, [i]nsert, [q]uit"
+        if multi:
+            controls = "[n]ext side, [p]rev side, " + controls
+        print(f"Playing {name} ({len(feed)} side(s)), inserting side {cur}.")
+        print(f"  Controls: {controls}."
+              + ("  Press [n]/[p] when the game asks you to turn the disk." if multi else ""))
+        kb = _KeyReader()
+        pos, reading, inserted, saved, writing = 0, False, False, False, False
+        _save_seq = [0]
+
+        def insert(side):
+            nonlocal cur, pos, reading, inserted
+            cur = side
+            t.emu_insert(True)
+            inserted, pos, reading = True, 0, False
+            print(f"  inserted side {cur}", flush=True)
+
+        def eject():
+            nonlocal inserted, reading
+            t.emu_insert(False)
+            inserted, reading = False, False
+            print("  ejected", flush=True)
+
+        def flip(delta):
+            # FDS software needs a real eject -> insert transition to see a side change.
+            eject()
+            time.sleep(0.4)
+            insert((cur + delta) % len(feed))
+
+        insert(cur)
+        try:
+            while True:
+                k = kb.get()
+                if k in ("q", "\x03"):
+                    break
+                elif k == "e":
+                    eject()
+                elif k == "i" and not inserted:
+                    insert(cur)
+                elif k == "n" and multi:
+                    flip(1)
+                elif k == "p" and multi:
+                    flip(-1)
+
+                if not inserted:
+                    time.sleep(0.02)
+                    continue
+                st = t.emu_state()
+                if st & transport.EMU_STATE_WRITE:
+                    writing = True
+                    if not saved:
+                        dmap = t.emu_dirty_map()
+                        pages = [p for p in range(1, 256) if dmap[p >> 3] & (1 << (p & 7))]
+                        # The device positions writes at build_side offsets: emu page P
+                        # -> feed offset (P-1)*0x100. Overlay them so the read-back verify
+                        # matches (fixes ERR.26). Read only the dirty pages (short window).
+                        for p in pages:
+                            off = (p - 1) * 0x100
+                            if off + 0x100 > len(feed[cur]):
+                                feed[cur].extend(b"\x00" * (off + 0x100 - len(feed[cur])))
+                            feed[cur][off:off + 0x100] = t.emu_read_buffer(p * 0x100, 0x100)
+                        print(f"  save: {len(pages)} page(s) written back to the emulated "
+                              f"disk (in-session)", flush=True)
+                        saved = True
+                    time.sleep(0.01)
+                    continue
+                if writing:
+                    # Falling edge of the write: it has settled. Re-read the dirty pages,
+                    # overlay them, and persist the decoded side back into the .fds.
+                    writing = False
+                    dmap = t.emu_dirty_map()
+                    pages = [p for p in range(1, 256) if dmap[p >> 3] & (1 << (p & 7))]
+                    for p in pages:
+                        off = (p - 1) * 0x100
+                        if off + 0x100 > len(feed[cur]):
+                            feed[cur].extend(b"\x00" * (off + 0x100 - len(feed[cur])))
+                        feed[cur][off:off + 0x100] = t.emu_read_buffer(p * 0x100, 0x100)
+                    if args.dump_saves:
+                        with open(f"{name}.settled{_save_seq[0]}.bin", "wb") as f:
+                            f.write(t.emu_read_buffer(0, 0x10000))
+                        with open(f"{name}.settled{_save_seq[0]}.map", "wb") as f:
+                            f.write(dmap)
+                        _save_seq[0] += 1
+                    ok = _persist_side(fds_buf, cur, bytes(feed[cur]), args.file)
+                    print(f"  save written to {name}" if ok
+                          else "  save decode failed (not written)", flush=True)
+                saved = False
+                now = bool(st & transport.EMU_STATE_READ)
+                if now and not reading:
+                    pos = 0
+                    print(f"  reading side {cur}...", flush=True)
+                reading = now
+                if now:
+                    chunk = feed[cur][pos:pos + 0x100]
+                    if not chunk:            # spin the disk: loop back to the start
+                        pos, chunk = 0, bytes(feed[cur][:0x100])
+                    if t.emu_feed(chunk):
+                        pos += 0x100
+                else:
+                    time.sleep(0.005)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if inserted:
+                t.emu_insert(False)
+            kb.close()
+            print("\nEjected.")
+    return 0
+
+
+def cmd_eject(_args) -> int:
+    with FdsStick.open() as dev:
+        dev.identify()
+        dev.t.emu_insert(False)
+        print("Ejected.")
+    return 0
+
+
 def cmd_diag_read(args) -> int:
     with FdsStick.open() as dev:
         dev.identify()
@@ -269,6 +477,16 @@ def build_parser() -> argparse.ArgumentParser:
     pa = sub.add_parser("add", help="Write .fds image(s) to flash and add to the boot menu.")
     pa.add_argument("files", nargs="+")
     pa.set_defaults(func=cmd_add)
+
+    pp = sub.add_parser("play", help="Play a .fds live from the PC via the RAM adapter.")
+    pp.add_argument("file")
+    pp.add_argument("--side", type=int, default=0, help="Side to insert first (default 0).")
+    pp.add_argument("--dump-saves", action="store_true",
+                    help="Diagnostic: dump each write's emulation buffer + dirty map to files.")
+    pp.set_defaults(func=cmd_play)
+
+    sub.add_parser("eject", help="Eject the emulated disk (clears a stuck play session).") \
+        .set_defaults(func=cmd_eject)
 
     pr = sub.add_parser("remove", help="Remove stored disk(s) from the boot menu.")
     pr.add_argument("index", type=int, nargs="+", help="Disk index/indices (see 'list').")
